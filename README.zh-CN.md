@@ -73,7 +73,7 @@ cc-connect 重启会带着原来的 `agent_session_id` 继续（日志里 `is_re
 - [cc-connect](https://github.com/chenhg5/cc-connect)（MIT）—— 必须，因为它读 cc-connect 的会话状态文件
 - Claude Code
 - zsh + python3
-- 可选：配额查询脚本（默认指向 [llm-quota](https://github.com/…) skill 的 `balance.py`；没有它的话，看门狗只做会话健康检查，不做配额接力）
+- 可选：配额查询脚本（默认指向 [llm-quota](https://github.com/innotools/llm-quota) 的 `balance.py`；没有它的话，看门狗只做会话健康检查，不做配额接力）
 
 ### 一键安装
 
@@ -205,7 +205,14 @@ A：`session-rotate.py` 依赖 cc-connect 的会话状态文件，其他场景�
 
 ---
 
-## 八、与上游 cc-connect 的关系
+## 八、相关项目
+
+- **[llm-quota](https://github.com/innotools/llm-quota)** — 看门狗消费的配额查询脚本：
+  你配置的每家大模型 provider 还剩多少（5h / 周 / MCP 月度窗口 + 充值余额）。
+
+---
+
+## 九、与上游 cc-connect 的关系
 
 本项目是 cc-connect 的**周边工具**，不改上游一行代码，只读它的会话状态文件、调用它的 CLI。上游是 MIT，本项目同样 MIT。
 

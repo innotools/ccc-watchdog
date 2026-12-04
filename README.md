@@ -80,8 +80,9 @@ Plus two design decisions that matter more than the code (see [Design trade-offs
 - [cc-connect](https://github.com/chenhg5/cc-connect) (MIT) — required, because the watchdog reads its session state
 - Claude Code
 - zsh + python3
-- Optional: a quota-query script (defaults to the `balance.py` from the `llm-quota` skill; without it the
-  watchdog still does session health checking, just no quota relay)
+- Optional: a quota-query script (defaults to `balance.py` from
+  [llm-quota](https://github.com/innotools/llm-quota); without it the watchdog still does
+  session health checking, just no quota relay)
 
 ### One-shot install
 
@@ -226,7 +227,15 @@ history is lost.
 
 ---
 
-## 8. Relationship to upstream cc-connect
+## 8. See also
+
+- **[llm-quota](https://github.com/innotools/llm-quota)** — the quota-query script this watchdog
+  consumes: how much is left on every Claude provider you have configured (5h / weekly / MCP
+  monthly windows, plus top-up balance).
+
+---
+
+## 9. Relationship to upstream cc-connect
 
 This project is a **companion tool** for cc-connect. It doesn't change a single line upstream — it
 only reads cc-connect's session state files and calls its CLI. Upstream is MIT; this project is MIT too.
