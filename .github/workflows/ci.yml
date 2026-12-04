@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: ShellCheck
+        uses: ludeeus/action-shellcheck@master
+        with:
+          scandir: ./bin
+          additional_files: ./install.sh ./hooks/session-context-carry.sh
+          severity: warning
+
+      - name: zsh 语法检查
+        run: |
+          sudo apt-get update && sudo apt-get install -y zsh
+          for f in bin/quota-watchdog.sh install.sh hooks/session-context-carry.sh; do
+            zsh -n "$f" || exit 1
+          done
+          # 配置文件样例也必须是合法 zsh
+          zsh -n config/watchdog.conf.example
+
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 语法与导入检查
+        run: |
+          python3 -m py_compile bin/session-rotate.py
+          python3 bin/session-rotate.py --help
+
+      - name: 冒烟测试（空环境下应优雅退出，不抛异常）
+        run: |
+          mkdir -p /tmp/empty-sessions
+          CC_SESSION_DIR=/tmp/empty-sessions \
+          CC_ARCHIVE_DIR=/tmp/empty-archive \
+          CC_PROJECT_DIR=/tmp/empty-projects \
+          python3 bin/session-rotate.py | tee /tmp/out.json
+          python3 -c "import json;d=json.load(open('/tmp/out.json'));assert 'activity' in d;print('ok')"
