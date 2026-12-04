@@ -40,8 +40,15 @@ fi
 
 # 找同目录下最近修改的另一个 transcript（按 session_id 排除自身，比文件名可靠）
 sid=$(printf '%s' "$input" | jq -r '.session_id // empty' 2>/dev/null)
-prev=$(ls -t "$dir"/*.jsonl 2>/dev/null | grep -v -F -- "${sid:-__none__}." | head -1)
-[ -n "$prev" ] && [ -f "$prev" ] || exit 0
+prev=""
+for f in "$dir"/*.jsonl; do
+  [ -f "$f" ] || continue
+  [ -n "$sid" ] && [ "${f##*/}" = "${sid}.jsonl" ] && continue
+  if [ -z "$prev" ] || [ "$f" -nt "$prev" ]; then
+    prev="$f"
+  fi
+done
+[ -n "$prev" ] || exit 0
 
 # 时间窗校验：上一会话太久远就不是「切换衔接」场景
 now=$(date +%s)
