@@ -5,26 +5,28 @@ on:
   pull_request:
 
 jobs:
-  lint:
+  shell:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: ShellCheck
+      # ShellCheck 不支持 zsh（SC1071），只对 bash 脚本跑
+      - name: ShellCheck (bash 脚本)
         uses: ludeeus/action-shellcheck@master
         with:
-          scandir: ./bin
-          additional_files: ./install.sh ./hooks/session-context-carry.sh
+          scandir: ./hooks
           severity: warning
 
       - name: zsh 语法检查
         run: |
           sudo apt-get update && sudo apt-get install -y zsh
-          for f in bin/quota-watchdog.sh install.sh hooks/session-context-carry.sh; do
+          for f in bin/quota-watchdog.sh install.sh config/watchdog.conf.example; do
+            echo "→ zsh -n $f"
             zsh -n "$f" || exit 1
           done
-          # 配置文件样例也必须是合法 zsh
-          zsh -n config/watchdog.conf.example
+
+      - name: bash 语法检查
+        run: bash -n hooks/session-context-carry.sh
 
   python:
     runs-on: ubuntu-latest
@@ -35,7 +37,7 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: 语法与导入检查
+      - name: 语法与帮助
         run: |
           python3 -m py_compile bin/session-rotate.py
           python3 bin/session-rotate.py --help
