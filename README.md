@@ -1,106 +1,116 @@
 # ccc-watchdog
 
-> cc-connect 的看门狗：**配额接力 + 会话自愈**。
-> 解决那个搜不到答案的报错 —— `Prompt is too long · automatic compaction failed: API Error: The model has reached its context window limit.`
+[English](README.md) | [简体中文](README.zh-CN.md)
+
+> A watchdog for [cc-connect](https://github.com/chenhg5/cc-connect): **quota relay + session self-healing**.
+> It fixes the error nobody can find an answer for — `Prompt is too long · automatic compaction failed: API Error: The model has reached its context window limit.`
 
 ```
-现象：飞书/企微里跟 cc-connect 聊天，无论发什么，都只回这一句
+Symptom: every message you send in the Feishu / WeCom chat gets the same reply:
 Prompt is too long · automatic compaction failed: API Error: The model has reached its context window limit.
 ```
 
-一旦出现，**这个会话就彻底死了** —— 任何重试都没用，因为连"压缩历史"这一步本身都会失败。
+Once it appears, **that session is dead for good** — no retry helps, because the "compact the history"
+step itself fails.
 
 ---
 
-## 一、根因：不是模型太小，是「换模型时没换会话」
+## 1. Root cause: not a small model — a provider switch without a session switch
 
-三个要素叠加：
+Three things have to line up:
 
-**① cc-connect 每个聊天会话复用同一个 Claude Code session（`--resume`）**
-历史只增不减。Claude Code 的 transcript 文件（`~/.claude/projects/<项目>/<session>.jsonl`）会一直涨。
+**① cc-connect reuses one Claude Code session per chat (`--resume`)**
+The history only grows. Claude Code's transcript file
+(`~/.claude/projects/<project>/<session>.jsonl`) keeps getting bigger.
 
-**② 配额看门狗会中途换 provider**
-常见用法是挂一个定时任务：provider 的周配额或 5h 窗口用满 → 自动切到下一个 provider → 重启 cc-connect。
+**② A quota watchdog swaps the provider in the middle of a session**
+The common setup is a scheduled job: when the provider's weekly quota or 5-hour window runs out →
+switch to the next provider → restart cc-connect.
 
-**③ 重启后老会话继续跑**
-cc-connect 重启会带着原来的 `agent_session_id` 继续（日志里 `is_resume=true`），**老上下文原封不动塞给新模型**。
+**③ After the restart the old session keeps running**
+cc-connect comes back with the same `agent_session_id` (`is_resume=true` in the log) and feeds the
+**entire old context to a different model**.
 
-于是：
+So:
 
 ```
-老会话在 [1M] 窗口的模型下攒了 1M token 上下文
-        ↓  看门狗切到 200K 窗口的模型
-新模型收到 1M token 的 prompt  → 直接超限
-        ↓  Claude Code 触发自动压缩
-压缩请求本身也要把整份 1M 历史发回去 → 同样超限
+old session accumulated ~1M tokens of context under a [1M]-window model
+        ↓  watchdog switches to a 200K-window model
+new model receives a 1M-token prompt  →  over the limit
+        ↓  Claude Code triggers auto-compaction
+the compaction request must send the whole 1M-token history back  →  also over the limit
         ↓
-压缩失败 → 会话永久死
+compaction fails → the session dies permanently
 ```
 
-实测数据：一次事故里会话 transcript 涨到 **131MB / 268 轮**，此后每条消息都只返回上面那句报错。
+Measured in the wild: a transcript grew to **131 MB / 268 turns**, after which every single message
+returned nothing but that error.
 
-### 关键推论
+### The key takeaway
 
-> **跨窗口族切 provider，必须同时轮换会话。**
-> 同窗口族内切换（比如 `[1M]` 账号之间）可以保留会话，上下文连续；
-> 跨族切换（`[1M]` → 200K）必须新建会话，否则必炸。
+> **When you switch provider across context-window families, you must rotate the session too.**
+> Switching *within* a family (e.g. between `[1M]` accounts) can keep the session and stay continuous;
+> switching *across* families (`[1M]` → 200K) needs a fresh session, or it will blow up.
 
-而且这个坑**只在换 provider 时触发** —— 平时用得好好的，突然某天配额一满就全线死掉，非常难查。
+And this only fires **when the provider changes** — everything works fine until quota runs out and
+the watchdog swaps models, then every chat dies at once. Extremely hard to debug.
 
 ---
 
-## 二、三个组件
+## 2. What's in the box
 
-| 文件 | 作用 |
+| File | Purpose |
 |---|---|
-| `bin/session-rotate.py` | **会话体检 + 轮换**。检测 transcript 尾部最后一条 assistant 消息是否为永久性 API 错误（压缩失败/超窗）→ 判定会话已死；或体积超阈值 → 归档。轮换 = 清 `agent_session_id` + 清 history，旧 id 挪进 `past_agent_session_ids`（cc-connect 的 `/switch` 仍可找回） |
-| `bin/quota-watchdog.sh` | **配额接力 + 活动门控**。配额用满 → 切下一个 provider；**跨窗口族切换时自动轮换会话**；空闲时不查配额不切换；回合正在跑时不切换 |
-| `hooks/session-context-carry.sh` | 可选的 Claude Code `SessionStart` hook：新会话启动时把上一会话结尾（≤6000 字 + 话题摘要）注入上下文，实现切模型后"接上文" |
+| `bin/session-rotate.py` | **Session health check + rotation.** Detects whether the last assistant message in a transcript is a permanent API error (compaction failure / context overflow) → session is dead; or the transcript exceeds a size threshold → archive. Rotation = clear `agent_session_id` + clear history, moving the old id into `past_agent_session_ids` (cc-connect's `/switch` can still find it) |
+| `bin/quota-watchdog.sh` | **Quota relay + activity gating.** When quota runs out → switch to the next provider; **cross-family switches rotate the session automatically**; while idle it doesn't query quota and doesn't switch; while a turn is in flight it doesn't switch |
+| `hooks/session-context-carry.sh` | Optional Claude Code `SessionStart` hook: injects the tail of the previous session (≤6000 chars + topic summary) into a fresh session so context carries over after a model switch |
 
-另有 `bin/` 之外的两个关键设计（见下文「设计取舍」）：
+Plus two design decisions that matter more than the code (see [Design trade-offs](#7-design-trade-offs)):
 
-- **跨窗口族才轮换**：同族切换保留上下文，避免每换一次 provider 就丢上下文。
-- **活动门控**：你主要在电脑前用，cc-connect 空闲时查配额只有副作用（照烧下一个 provider 的周额度 + 重启打断会话）。
+- **Only cross-family switches rotate** — same-family switches keep the context continuous.
+- **Idle means no quota work** — if you mostly work at the computer, polling quota while cc-connect is
+  idle only burns the next provider's weekly quota and restarts cc-connect for nothing.
 
 ---
 
-## 三、安装
+## 3. Install
 
-### 依赖
+### Requirements
 
-- [cc-connect](https://github.com/chenhg5/cc-connect)（MIT）—— 必须，因为它读 cc-connect 的会话状态文件
+- [cc-connect](https://github.com/chenhg5/cc-connect) (MIT) — required, because the watchdog reads its session state
 - Claude Code
 - zsh + python3
-- 可选：配额查询脚本（默认指向 [llm-quota](https://github.com/…) skill 的 `balance.py`；没有它的话，看门狗只做会话健康检查，不做配额接力）
+- Optional: a quota-query script (defaults to the `balance.py` from the `llm-quota` skill; without it the
+  watchdog still does session health checking, just no quota relay)
 
-### 一键安装
+### One-shot install
 
 ```bash
-git clone https://github.com/yushine/ccc-watchdog.git
+git clone https://github.com/innotools/ccc-watchdog.git
 cd ccc-watchdog
 ./install.sh
 ```
 
-`install.sh` 做三件事：
+`install.sh` does three things:
 
-1. 复制 `bin/*` 到 `~/.cc-connect/`（可覆盖）
-2. 生成 `~/.cc-connect/watchdog.conf`（从 `config/watchdog.conf.example` 复制）
-3. 注册 cc-connect 的 cron 任务（默认每 10 分钟一次）
+1. copies `bin/*` into `~/.cc-connect/` (overwriting is fine)
+2. generates `~/.cc-connect/watchdog.conf` from `config/watchdog.conf.example`
+3. registers a cc-connect cron job (every 10 minutes by default)
 
-### 手动安装
+### Manual install
 
 ```bash
 cp bin/quota-watchdog.sh bin/session-rotate.py ~/.cc-connect/
 cp config/watchdog.conf.example ~/.cc-connect/watchdog.conf
-$EDITOR ~/.cc-connect/watchdog.conf          # 填 provider 名单与配额映射
+$EDITOR ~/.cc-connect/watchdog.conf          # fill in CHAIN / QUOTA_MAP
 
 cc-connect cron add \
   --cron "*/10 * * * *" \
   --exec "$HOME/.cc-connect/quota-watchdog.sh" \
-  --desc "cc-connect 配额看门狗"
+  --desc "cc-connect quota watchdog"
 ```
 
-### 顺手装上上下文衔接 hook（可选）
+### Optional: the context-carry hook
 
 ```bash
 mkdir -p ~/.claude/hooks
@@ -108,7 +118,7 @@ cp hooks/session-context-carry.sh ~/.claude/hooks/
 chmod +x ~/.claude/hooks/session-context-carry.sh
 ```
 
-在 `~/.claude/settings.json` 里注册：
+Register it in `~/.claude/settings.json`:
 
 ```json
 {
@@ -122,92 +132,108 @@ chmod +x ~/.claude/hooks/session-context-carry.sh
 
 ---
 
-## 四、配置
+## 4. Configuration
 
-`~/.cc-connect/watchdog.conf`（见 `config/watchdog.conf.example`）：
+`~/.cc-connect/watchdog.conf` (see `config/watchdog.conf.example`):
 
 ```sh
-# 配额接力链：cc-connect config.toml 里的 provider 别名
-# 把 [1M] 窗口族放前面（同族切换保留上下文）
+# Quota relay chain: provider aliases as they appear in cc-connect's config.toml
+# Put the [1M] family first — same-family switches keep the session continuous.
 CHAIN=(minimax-a minimax-b minimax-c provider-d)
 
-# provider 别名 → 配额查询脚本返回的 provider 名
+# provider alias → provider name returned by the quota query script
 QUOTA_MAP="minimax-a=MiniMax - A;minimax-b=MiniMax - B"
 
-WEEKLY_MAX=95          # 周配额用满即切换
-H5_MAX=95              # 5h 窗口用满即切换
-ACTIVE_WINDOW_MIN=15   # 空闲多久后不再查配额/切换
-CTX_MAX_MB=40          # transcript 超过多少 MB 归档
+WEEKLY_MAX=95          # switch when the weekly window is this used
+H5_MAX=95              # switch when the 5h window is this used
+ACTIVE_WINDOW_MIN=15   # idle for this long → stop querying quota / switching
+CTX_MAX_MB=40          # archive transcripts larger than this
 ```
 
-环境变量也可以覆盖（方便临时调整）：
+Environment variables override the config (handy for one-off tweaks):
 
-| 变量 | 作用 |
+| Variable | Effect |
 |---|---|
-| `CC_HOME` | cc-connect 数据目录（默认 `~/.cc-connect`） |
-| `CC_CHAIN_OVERRIDE` | 临时换一条接力链 |
-| `CC_ACTIVE_WINDOW_MIN` | 活动门控窗口（分钟） |
-| `CC_CTX_MAX_MB` | transcript 体积上限 |
-| `CC_BALANCE_CMD` | 配额查询脚本路径 |
-| `CC_WORK_DIR` | Claude Code 工作目录（决定 transcript 在哪） |
-| `CC_FORCE_NOTIFY=1` | 只发一条通知自检，不切换不轮换 |
+| `CC_HOME` | cc-connect data dir (default `~/.cc-connect`) |
+| `CC_CHAIN_OVERRIDE` | temporarily use a different relay chain |
+| `CC_ACTIVE_WINDOW_MIN` | activity-gating window (minutes) |
+| `CC_CTX_MAX_MB` | transcript size limit |
+| `CC_BALANCE_CMD` | path to the quota query script |
+| `CC_WORK_DIR` | Claude Code working dir (determines where transcripts live) |
+| `CC_FORCE_NOTIFY=1` | send one test notification, without switching or rotating |
 
 ---
 
-## 五、验证
+## 5. Verify
 
 ```bash
-# 会话体检（只读，打印 JSON）
+# session health check (read-only, prints JSON)
 python3 ~/.cc-connect/session-rotate.py
 
-# 看门狗干跑一次（健康时应当完全静默）
+# dry run the watchdog (should be completely silent when healthy)
 zsh ~/.cc-connect/quota-watchdog.sh
 
-# 通知链路自检
+# test the notification path
 CC_FORCE_NOTIFY=1 zsh ~/.cc-connect/quota-watchdog.sh
 ```
 
-看门狗的日志在 `~/.cc-connect/quota-watchdog.log`。
+The watchdog log lives at `~/.cc-connect/quota-watchdog.log`.
 
 ---
 
-## 六、常见问题
+## 6. FAQ
 
-**Q：还是报 `Prompt is too long` 怎么办？**
-A：先发一条 `/new`（cc-connect 内建命令）新建会话。watchdog 会在下个周期自动轮换，但 `/new` 立刻生效。
+**Q: still seeing `Prompt is too long`?**
+A: send `/new` (a built-in cc-connect command) to start a fresh session — it takes effect immediately.
+The watchdog will also rotate it on its next cycle.
 
-**Q：为什么 Claude Code 的自动压缩没救回来？**
-A：压缩请求本身需要把整份历史发回去。历史已经超窗了，压缩请求只会更大 —— 这是一个"死锁"，Claude Code 自己也救不回来，只能新建会话。
+**Q: why doesn't Claude Code's auto-compaction save it?**
+A: the compaction request itself has to send the whole history back. If the history is already over
+the limit, the compaction request is even bigger — a deadlock Claude Code cannot escape. The only way
+out is a new session.
 
-**Q：会不会动不动就丢上下文？**
-A：只在两种情况下轮换：① 跨窗口族切 provider ② 会话真的已经报错死掉。同族切换和日常使用都不动。
+**Q: will I lose context all the time?**
+A: only in two cases: ① a cross-window-family provider switch ② the session already errored out.
+Same-family switches and normal usage never rotate anything.
 
-**Q：watchdog 重启 cc-connect 会打断我正在跑的任务吗？**
-A：会。所以加了"回合正在跑 → 本轮不切换"的守卫。
+**Q: won't the watchdog restart interrupt a running task?**
+A: it would, which is why there's a guard: while a turn is in flight, the watchdog skips the switch.
 
-**Q：不用 cc-connect 的话这套有用吗？**
-A：`session-rotate.py` 依赖 cc-connect 的会话状态文件，其他场景不适用。但根因分析（换 provider 时必须换会话）对任何"复用 session + 多 provider"的场景都成立。
-
----
-
-## 七、设计取舍
-
-**为什么不做"每次切换都轮换"？**
-最简单也最安全，但配额接力每几小时就会切一次（各家周配额轮流烧），每切一次丢一次上下文，太浪费。改成"只跨族才轮换"，同族切换保留连续性。
-
-**为什么空闲时不查配额？**
-查配额本身很便宜（几秒网络请求），但**切换**有副作用：不在线的时候切 provider，等于白白消耗下一个 provider 的周额度（周配额不用就作废），还要重启 cc-connect。收益 ≈ 0，副作用实在。
-
-**为什么 transcript 要归档而不是删？**
-两件事：一是 Claude Code 的 `SessionStart` hook 会全量 `jq` 解析最近一个 transcript，131MB 的文件会让每次启动都变慢；二是 hook 注入的"上一会话结尾"如果全是报错噪音，新会话一开始就是脏上下文。归档到 `~/.cc-connect/archive/transcripts/` 两个问题一起解决，且历史不丢。
+**Q: is this useful without cc-connect?**
+A: `session-rotate.py` depends on cc-connect's session state files, so no. But the root-cause analysis
+(switch provider ⇒ switch session) holds for any setup that combines session reuse with multiple
+providers.
 
 ---
 
-## 八、与上游 cc-connect 的关系
+## 7. Design trade-offs
 
-本项目是 cc-connect 的**周边工具**，不改上游一行代码，只读它的会话状态文件、调用它的 CLI。上游是 MIT，本项目同样 MIT。
+**Why not "rotate on every switch"?**
+Simplest and safest, but the quota relay switches every few hours (each vendor's weekly quota burns
+in turn), and rotating every time would throw away the context each time. Rotating only across
+families keeps continuity where it's safe.
 
-上游仓库里目前没有类似功能（配额接力 / 会话自愈）。如果你觉得有用，欢迎给 [chenhg5/cc-connect](https://github.com/chenhg5/cc-connect) 提 issue 推荐本项目。
+**Why skip quota checks while idle?**
+Querying quota is cheap (a few seconds of network), but the **switch** is not: switching while you're
+away burns the next provider's weekly quota for nothing (a weekly quota that goes unused is wasted),
+and it restarts cc-connect. Benefit ≈ 0, cost is real.
+
+**Why archive transcripts instead of deleting them?**
+Two reasons: ① Claude Code's `SessionStart` hook parses the most recent transcript with `jq`, so a
+131 MB file makes every startup slow; ② the "tail of the previous session" it injects is all error
+noise if the session died. Archiving into `~/.cc-connect/archive/transcripts/` fixes both, and no
+history is lost.
+
+---
+
+## 8. Relationship to upstream cc-connect
+
+This project is a **companion tool** for cc-connect. It doesn't change a single line upstream — it
+only reads cc-connect's session state files and calls its CLI. Upstream is MIT; this project is MIT too.
+
+Upstream currently has no equivalent feature (quota relay / session self-healing). If you find it
+useful, feel free to open an issue on
+[chenhg5/cc-connect](https://github.com/chenhg5/cc-connect) recommending this project.
 
 ---
 
