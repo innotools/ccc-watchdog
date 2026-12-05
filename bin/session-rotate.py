@@ -56,7 +56,16 @@ DEAD_SIGNATURES = ("automatic compaction failed", "context window limit")
 TAIL_BYTES = 2 * 1024 * 1024
 # 新建会话宽限期：刚 spawn 的 session transcript 可能还没落盘，别误判
 GRACE_MIN = int(os.environ.get("CC_ROTATE_GRACE_MIN", "15"))
-LOG_PATH = HOME / "Library" / "Logs" / "cc-connect.log"
+LOG_PATH = Path(os.environ.get("CC_LOG_PATH") or (HOME / "Library" / "Logs" / "cc-connect.log"))
+# 判定「回合在跑」用的日志尾部字节数。必须够大，否则回合开跑的那行会被挤出窗口
+# → 误判成空闲 → 看门狗把正在跑的回合杀掉。
+LOG_TAIL_BYTES = int(os.environ.get("CC_LOG_TAIL_BYTES", str(4 * 1024 * 1024)))
+# 单个回合超过这个分钟数还没结束 → 视为陈旧（失败的回合不会写 turn complete，
+# 不设上限的话一次失败就会把 session 永久卡在「在跑」，看门狗从此再不切 provider，
+# 配额打满时模型直接死给你看）。实测正常回合 7s~3min，20min 已经很宽松。
+TURN_MAX_MIN = int(os.environ.get("CC_TURN_MAX_MIN", "20"))
+# transcript 最近被写过 → agent 正在输出（回合进行中的独立信号，不依赖日志）。
+TRANSCRIPT_FRESH_SEC = int(os.environ.get("CC_TRANSCRIPT_FRESH_SEC", "90"))
 
 
 def _read_work_dir():
@@ -127,12 +136,103 @@ def load_session_files():
     return [p for p in sorted(SESSION_DIR.glob("*.json")) if p.is_file()]
 
 
+def _log_ts(line):
+    """从日志行取时间戳（结构化 time= 与 Go 标准输出 2026/12/05 11:20:01 两种）。"""
+    m = re.search(r"time=(\d{4}-\d\d-\d\dT[\d:.+]+)", line)
+    if m:
+        try:
+            return datetime.fromisoformat(m.group(1))
+        except Exception:
+            return None
+    m = re.search(r"^(\d{4}/\d\d/\d\d \d\d:\d\d:\d\d)", line)
+    if m:
+        try:
+            return datetime.strptime(m.group(1), "%Y/%m/%d %H:%M:%S").astimezone()
+        except Exception:
+            return None
+    return None
+
+
+def _sessions_in_flight():
+    """回放日志里的回合生命周期事件，返回「正在跑回合」的 session id 集合。
+
+    事件（都带 session= 字段，按 session 分别追踪）：
+      processing message / processing queued message → 该 session 有回合开跑
+      turn complete                                  → 该 session 回合结束
+    daemon 级事件（shutting down / claudeSession 进程退出）→ 所有在跑的回合都没了。
+
+    为什么按 session 分别追踪：多聊天（飞书 + 企微）时，「取最后一个事件」会把
+    A 聊天的开跑事件和 B 聊天的结束事件混在一起，误判成空闲 → 看门狗把 A 正在跑
+    的回合杀掉——这正是「聊着聊着就不回复」的直接死因。
+    """
+    events = {}   # session id -> "start" / "done"
+    try:
+        size = LOG_PATH.stat().st_size
+        with LOG_PATH.open("rb") as fh:
+            fh.seek(max(0, size - LOG_TAIL_BYTES))
+            tail = fh.read().decode("utf-8", "replace")
+    except OSError:
+        return set()
+
+    now = datetime.now(timezone.utc)
+    for line in tail.splitlines():
+        ts = _log_ts(line)
+        if ts is not None:
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            if (now - ts).total_seconds() > TURN_MAX_MIN * 60:
+                continue     # 太老的事件不参与判定（陈旧回合不算在跑）
+        kind = None
+        if 'msg="processing message"' in line or 'msg="processing queued message"' in line:
+            kind = "start"
+        elif 'msg="turn complete"' in line:
+            kind = "done"
+        elif ("shutting down..." in line
+                or "claudeSession: process failed" in line
+                or "claudeSession: exited cleanly after stdin close" in line):
+            events.clear()      # daemon 重启 / agent 进程退出 → 所有回合都没了
+            continue
+        if kind is None:
+            continue
+        m = re.search(r"session=(\S+)", line)
+        if not m:
+            events.clear()      # 认不出 session 的回合事件 → 保守当作全都不在跑
+            continue
+        events[m.group(1)] = kind
+    return {sid for sid, kind in events.items() if kind == "start"}
+
+
+def _transcript_fresh(now):
+    """活跃 session 的 transcript 最近被写过 → agent 正在输出（回合进行中）。
+
+    这是不依赖日志的独立信号：日志被截断/轮转/格式变化时仍能兜住「回合在跑」。
+    """
+    pdir = project_dir()
+    for f in load_session_files():
+        try:
+            d = json.loads(f.read_text())
+        except Exception:
+            continue
+        for s in (d.get("sessions") or {}).values():
+            aid = s.get("agent_session_id") or ""
+            if not aid:
+                continue
+            try:
+                mt = (pdir / f"{aid}.jsonl").stat().st_mtime
+            except OSError:
+                continue
+            if now.timestamp() - mt <= TRANSCRIPT_FRESH_SEC:
+                return True
+    return False
+
+
 def activity():
     """cc-connect 活动状态：最近一次活动时间 + 是否有回合正在跑。
 
     活动时间取 sessions 的 updated_at（最后一次回合完成）与 cc-connect 日志 mtime
-    的较晚者；回合在跑 = 日志里 "processing message" 比 "turn complete" 多
-    （只看最近 30 分钟内的行，避免陈旧失衡）。
+    的较晚者；回合在跑 = 日志按 session 回放后仍有「开跑但没结束」的 session，
+    或活跃 transcript 最近刚被写过。两个信号都偏保守（宁可判成在跑，也不误判空闲），
+    因为误判空闲的代价是直接杀掉用户正在等的回合。
     """
     last = None
     for f in load_session_files():
@@ -158,36 +258,15 @@ def activity():
     except OSError:
         pass
 
-    in_flight = False
-    try:
-        size = LOG_PATH.stat().st_size
-        with LOG_PATH.open("rb") as fh:
-            fh.seek(max(0, size - 400000))
-            tail = fh.read().decode("utf-8", "replace")
-        cutoff = datetime.now(timezone.utc).timestamp() - 1800
-        proc = done = 0
-        for line in tail.splitlines():
-            ts = re.search(r"time=(\d{4}-\d\d-\d\dT[\d:.]+\+\d\d:\d\d)", line)
-            stale = False
-            if ts:
-                try:
-                    stale = datetime.fromisoformat(ts.group(1)).timestamp() < cutoff
-                except Exception:
-                    stale = False
-            if stale:
-                continue
-            if "processing message" in line:
-                proc += 1
-            elif "turn complete" in line:
-                done += 1
-        in_flight = proc > done
-    except OSError:
-        pass
+    now = datetime.now(timezone.utc)
+    inflight = _sessions_in_flight()
+    in_flight = bool(inflight) or _transcript_fresh(now)
 
     return {"last_activity": last.isoformat() if last else None,
-            "minutes_since_activity": round((datetime.now(timezone.utc) - last).total_seconds() / 60, 1)
+            "minutes_since_activity": round((now - last).total_seconds() / 60, 1)
             if last else None,
-            "turn_in_flight": in_flight}
+            "turn_in_flight": in_flight,
+            "inflight_sessions": sorted(inflight)}
 
 
 def check():
